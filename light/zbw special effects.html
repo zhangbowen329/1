@@ -1,0 +1,527 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>WebAR Colorful Fluid Particles V3</title>
+    <style>
+        body { margin: 0; overflow: hidden; background-color: #020205; font-family: 'Courier New', sans-serif; }
+        #canvas-container { position: absolute; top: 0; left: 0; width: 100%; height: 100%; z-index: 1; }
+        #video-input { position: absolute; top: 0; left: 0; opacity: 0; pointer-events: none; z-index: 0; }
+        
+        #ui-layer {
+            position: absolute; top: 0; left: 0; width: 100%; height: 100%; z-index: 10;
+            pointer-events: none; display: flex; flex-direction: column; justify-content: center; align-items: center;
+        }
+        
+        #start-btn {
+            pointer-events: auto; padding: 15px 40px; 
+            background: linear-gradient(45deg, #ff00aa, #00ffff);
+            border: none; color: #fff; font-size: 20px; cursor: pointer; font-weight: bold;
+            transition: 0.3s; text-transform: uppercase; letter-spacing: 2px;
+            box-shadow: 0 0 30px rgba(255, 0, 170, 0.5);
+            border-radius: 30px;
+        }
+        #start-btn:hover { transform: scale(1.05); box-shadow: 0 0 50px rgba(0, 255, 255, 0.8); }
+        
+        #status {
+            position: absolute; top: 20px; left: 20px; color: rgba(255,255,255,0.8);
+            background: rgba(0, 0, 0, 0.6); padding: 15px; border-radius: 10px;
+            font-size: 14px; line-height: 1.6; pointer-events: none;
+            backdrop-filter: blur(5px);
+            border: 1px solid rgba(255,255,255,0.1);
+        }
+        .highlight { color: #00ffff; font-weight: bold; text-shadow: 0 0 5px #00ffff; }
+        .rainbow-text {
+             background-image: linear-gradient(to left, violet, indigo, blue, green, yellow, orange, red);
+             -webkit-background-clip: text;
+             color: transparent;
+             font-weight: bold;
+        }
+    </style>
+
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/control_utils/control_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/drawing_utils/drawing_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js" crossorigin="anonymous"></script>
+</head>
+<body>
+
+<div id="ui-layer">
+    <div id="status">
+        <span class="rainbow-text">WebAR 彩色流体粒子 V3</span><br>
+        状态: <span id="status-text">等待启动...</span><br>
+        手势: <span id="gesture-text" class="highlight">--</span><br>
+        粒子数: <span class="highlight">40,000</span> | FPS: <span id="fps-text">0</span>
+    </div>
+    <button id="start-btn">开启魔幻之旅</button>
+</div>
+
+<video id="video-input" playsinline></video>
+<div id="canvas-container"></div>
+
+<script type="importmap">
+    {
+        "imports": {
+            "three": "https://unpkg.com/three@0.160.0/build/three.module.js"
+        }
+    }
+</script>
+
+<script type="module">
+    import * as THREE from 'three';
+
+    // --- V3 核心配置调整 ---
+    const CONFIG = {
+        particleCount: 40000, // 提升到 4万粒子
+        // 物理参数调整：更软、更粘
+        stiffness: 0.018, // 劲度系数降低 (原来是0.03)，更柔顺
+        damping: 0.94,    // 阻尼增加 (原来是0.88)，更像液体
+        windForce: 7.0,
+        windThreshold: 0.015,
+        explosionForce: 1.5 // 切换时的爆发力
+    };
+
+    // --- 全局变量 ---
+    let camera, scene, renderer, points;
+    let particlesData = [];
+    let currentShape = 'sphere';
+    let handCentroid = new THREE.Vector3();
+    // 使用平滑后的速度
+    let smoothedHandVelocity = new THREE.Vector3();
+    let previousHandPos = new THREE.Vector3();
+    let handSizeFactor = 0;
+    
+    const shapes = { sphere: [], torus: [], text: [], star: [], heart: [] };
+    
+    // DOM
+    const statusText = document.getElementById('status-text');
+    const gestureText = document.getElementById('gesture-text');
+    const fpsText = document.getElementById('fps-text');
+    const videoElement = document.getElementById('video-input');
+
+    // --- 自定义着色器 (实现五彩斑斓和随机变换) ---
+    const particleVertexShader = `
+        uniform float uTime;
+        uniform float uSize;
+        attribute vec3 initialPosition; // 使用初始位置作为颜色种子
+        varying vec3 vColor;
+
+        // 辅助函数：HSL转RGB
+        vec3 hsl2rgb(vec3 c) {
+            vec3 rgb = clamp(abs(mod(c.x * 6.0 + vec3(0.0, 4.0, 2.0), 6.0) - 3.0) - 1.0, 0.0, 1.0);
+            return c.z + c.y * (rgb - 0.5) * (1.0 - abs(2.0 * c.z - 1.0));
+        }
+
+        void main() {
+            vec4 mvPosition = modelViewMatrix * vec4(position, 1.0);
+            gl_Position = projectionMatrix * mvPosition;
+
+            // 根据距离衰减粒子大小
+            gl_PointSize = uSize * (30.0 / -mvPosition.z);
+
+            // --- 颜色魔法区域 ---
+            // 基于初始空间位置生成色相(Hue)
+            float hue = atan(initialPosition.y, initialPosition.x) + initialPosition.z * 0.05;
+            // 随时间缓慢偏移色相
+            hue += uTime * 0.2;
+            
+            // 饱和度和亮度增加一些随机感
+            float saturation = 0.8 + sin(initialPosition.x * 0.1 + uTime) * 0.2;
+            float lightness = 0.6 + cos(initialPosition.y * 0.1 + uTime) * 0.3;
+
+            // 转换为 RGB 并传递给片元着色器
+            vColor = hsl2rgb(vec3(hue, saturation, lightness));
+        }
+    `;
+
+    const particleFragmentShader = `
+        varying vec3 vColor;
+        void main() {
+            // 将方形点绘制成圆形
+            float dist = length(gl_PointCoord - vec2(0.5));
+            if (dist > 0.5) discard;
+
+            // 边缘柔化
+            float alpha = smoothstep(0.5, 0.3, dist);
+
+            // 输出最终颜色
+            gl_FragColor = vec4(vColor, alpha * 0.8); // 0.8 总体透明度
+        }
+    `;
+
+
+    // --- 1. Three.js 初始化 ---
+    function initThree() {
+        const container = document.getElementById('canvas-container');
+        scene = new THREE.Scene();
+        // 使用黑色迷雾增加深邃感
+        scene.fog = new THREE.FogExp2(0x020205, 0.015);
+
+        camera = new THREE.PerspectiveCamera(60, window.innerWidth / window.innerHeight, 0.1, 200);
+        camera.position.z = 40;
+
+        renderer = new THREE.WebGLRenderer({ antialias: false, alpha: true }); // 粒子多时关闭AA提升性能
+        renderer.setSize(window.innerWidth, window.innerHeight);
+        // 限制像素比，防止高分屏卡顿
+        renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2)); 
+        container.appendChild(renderer.domElement);
+
+        // 初始化 Geometry
+        const geometry = new THREE.BufferGeometry();
+        const positions = new Float32Array(CONFIG.particleCount * 3);
+        const initialPositions = new Float32Array(CONFIG.particleCount * 3); // 用于着色器种子
+        
+        for (let i = 0; i < CONFIG.particleCount; i++) {
+            const x = (Math.random()-0.5) * 150;
+            const y = (Math.random()-0.5) * 150;
+            const z = (Math.random()-0.5) * 150;
+            
+            positions[i*3] = x; positions[i*3+1] = y; positions[i*3+2] = z;
+            initialPositions[i*3] = x; initialPositions[i*3+1] = y; initialPositions[i*3+2] = z;
+            
+            particlesData.push({
+                vx: 0, vy: 0, vz: 0, // 速度
+                tx: 0, ty: 0, tz: 0  // 目标位置
+            });
+        }
+        
+        geometry.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+        geometry.setAttribute('initialPosition', new THREE.BufferAttribute(initialPositions, 3));
+        
+        // 使用 ShaderMaterial 替换 PointsMaterial
+        const material = new THREE.ShaderMaterial({
+            uniforms: {
+                uTime: { value: 0.0 },
+                // 根据屏幕像素比调整基础粒子大小
+                uSize: { value: 1.8 * renderer.getPixelRatio() } 
+            },
+            vertexShader: particleVertexShader,
+            fragmentShader: particleFragmentShader,
+            transparent: true,
+            depthWrite: false, //这对于透明粒子至关重要
+            blending: THREE.AdditiveBlending
+        });
+
+        points = new THREE.Points(geometry, material);
+        scene.add(points);
+
+        precalculateShapes();
+        setShape('sphere');
+
+        window.addEventListener('resize', () => {
+            camera.aspect = window.innerWidth / window.innerHeight;
+            camera.updateProjectionMatrix();
+            renderer.setSize(window.innerWidth, window.innerHeight);
+            // 更新 shader 中的 uSize
+            points.material.uniforms.uSize.value = 1.8 * renderer.getPixelRatio();
+        });
+
+        animate(0);
+    }
+
+    // --- 2. 形状算法 (增加了一些随机散布让4万个粒子不那么密集) ---
+    function precalculateShapes() {
+        const pc = CONFIG.particleCount;
+        // 球体
+        for(let i=0; i<pc; i++) {
+            const phi = Math.acos(-1 + (2 * i) / pc);
+            const theta = Math.sqrt(pc * Math.PI) * phi;
+            const r = 10 + Math.random() * 2; // 半径增加随机厚度
+            shapes.sphere.push({
+                x: r * Math.sin(phi) * Math.cos(theta),
+                y: r * Math.sin(phi) * Math.sin(theta),
+                z: r * Math.cos(phi)
+            });
+        }
+
+        // 圆环
+        for(let i=0; i<pc; i++) {
+            const u = Math.random() * Math.PI * 2;
+            const v = Math.random() * Math.PI * 2;
+            const R = 8; const r = 3 + Math.random(); 
+            shapes.torus.push({
+                x: (R + r*Math.cos(v)) * Math.cos(u),
+                y: (R + r*Math.cos(v)) * Math.sin(u),
+                z: r * Math.sin(v)
+            });
+        }
+
+        // 星形
+        for(let i=0; i<pc; i++) {
+            const a = Math.random() * Math.PI * 2;
+            // 使用更复杂的极坐标公式生成胖星星
+            const r = 10 * Math.pow(Math.cos(5 * a/2 + 0.3), 2) + Math.random()*3;
+            shapes.star.push({
+                x: r * Math.cos(a),
+                y: r * Math.sin(a),
+                z: (Math.random()-0.5) * 4
+            });
+        }
+
+        // 爱心
+        for(let i=0; i<pc; i++) {
+            let t = Math.random() * Math.PI * 2;
+            // 经典心形方程
+            let x = 16 * Math.pow(Math.sin(t), 3);
+            let y = 13 * Math.cos(t) - 5 * Math.cos(2*t) - 2 * Math.cos(3*t) - Math.cos(4*t);
+            // 在内部随机填充
+            const scale = Math.sqrt(Math.random()) * 0.7;
+            shapes.heart.push({
+                x: x * scale,
+                y: y * scale,
+                z: (Math.random()-0.5) * 6
+            });
+        }
+
+        generateText("张博闻");
+    }
+
+    function generateText(text) {
+        const cvs = document.createElement('canvas');
+        cvs.width = 512; cvs.height = 256;
+        const ctx = cvs.getContext('2d');
+        ctx.fillStyle = '#000'; ctx.fillRect(0,0,512,256);
+        ctx.fillStyle = '#fff'; 
+        ctx.font = 'bold 120px "Microsoft YaHei"';
+        ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+        ctx.fillText(text, 256, 128);
+        
+        const data = ctx.getImageData(0,0,512,256).data;
+        const valid = [];
+        // 提高采样密度以适应更多粒子
+        for(let y=0; y<256; y+=2) {
+            for(let x=0; x<512; x+=2) {
+                if(data[(y*512+x)*4] > 50) {
+                    valid.push({x:(x-256)/8, y:-(y-128)/8});
+                }
+            }
+        }
+        
+        for(let i=0; i<CONFIG.particleCount; i++) {
+            if(valid.length) {
+                const p = valid[i % valid.length];
+                // 增加 Z 轴厚度和一点随机抖动，让文字看起来更立体松散
+                shapes.text.push({
+                    x: p.x + (Math.random()-0.5), 
+                    y: p.y + (Math.random()-0.5), 
+                    z: (Math.random()-0.5) * 3
+                });
+            } else {
+                shapes.text.push({x:0,y:0,z:0});
+            }
+        }
+    }
+
+    function setShape(key) {
+        if(currentShape === key) return;
+        currentShape = key;
+        gestureText.innerText = key.toUpperCase();
+        
+        // 爆炸特效：给予一个瞬间的径向随机速度
+        particlesData.forEach(p => {
+            const dir = new THREE.Vector3(Math.random()-0.5, Math.random()-0.5, Math.random()-0.5).normalize();
+            p.vx += dir.x * CONFIG.explosionForce;
+            p.vy += dir.y * CONFIG.explosionForce;
+            p.vz += dir.z * CONFIG.explosionForce;
+        });
+
+        const targetArr = shapes[key];
+        for(let i=0; i<CONFIG.particleCount; i++) {
+            particlesData[i].tx = targetArr[i].x;
+            particlesData[i].ty = targetArr[i].y;
+            particlesData[i].tz = targetArr[i].z;
+        }
+    }
+
+    // --- 3. MediaPipe 手势逻辑 ---
+    function initMediaPipe() {
+        statusText.innerText = "正在加载视觉模型，请稍候...";
+        document.getElementById('start-btn').style.display = 'none';
+        
+        const hands = new Hands({locateFile: (file) => {
+            return `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${file}`;
+        }});
+
+        hands.setOptions({
+            maxNumHands: 1,
+            modelComplexity: 1,
+            minDetectionConfidence: 0.7,
+            minTrackingConfidence: 0.6 // 提高一点追踪信心阈值
+        });
+
+        hands.onResults(onHandsResult);
+
+        const cameraUtils = new Camera(videoElement, {
+            onFrame: async () => {
+                await hands.send({image: videoElement});
+            },
+            width: 640,
+            height: 480
+        });
+
+        cameraUtils.start()
+            .then(() => {
+                statusText.innerText = "系统就绪！请在摄像头前展示手势";
+                statusText.classList.add('highlight');
+            })
+            .catch(err => {
+                statusText.innerText = "错误: 摄像头启动失败，请检查权限或使用HTTPS/本地环境。";
+                console.error(err);
+            });
+    }
+
+    function onHandsResult(results) {
+        if (!results.multiHandLandmarks || results.multiHandLandmarks.length === 0) {
+            handSizeFactor = THREE.MathUtils.lerp(handSizeFactor, 0, 0.1); // 平滑消失
+            return;
+        }
+
+        const lm = results.multiHandLandmarks[0];
+
+        // 1. 计算手掌中心
+        const cx = (lm[0].x + lm[5].x + lm[9].x + lm[13].x + lm[17].x) / 5;
+        const cy = (lm[0].y + lm[5].y + lm[9].y + lm[13].y + lm[17].y) / 5;
+        
+        const worldX = (0.5 - cx) * 50; 
+        const worldY = (0.5 - cy) * 40; 
+        const worldZ = lm[0].z * 20;
+        
+        handCentroid.set(worldX, worldY, worldZ);
+
+        // 2. 计算并平滑速度 (Bug Fix: 减少抖动)
+        const rawVelocity = new THREE.Vector3().copy(handCentroid).sub(previousHandPos);
+        // 使用指数移动平均平滑速度 (Lerp factor 越小越平滑)
+        smoothedHandVelocity.lerp(rawVelocity, 0.3); 
+        previousHandPos.copy(handCentroid);
+
+        // 3. 计算手的大小
+        let minX=1, maxX=0, minY=1, maxY=0;
+        lm.forEach(p => {
+            if(p.x < minX) minX = p.x; if(p.x > maxX) maxX = p.x;
+            if(p.y < minY) minY = p.y; if(p.y > maxY) maxY = p.y;
+        });
+        const area = (maxX - minX) * (maxY - minY);
+        handSizeFactor = THREE.MathUtils.lerp(handSizeFactor, area * 6, 0.1);
+
+        detectGesture(lm);
+    }
+
+    function detectGesture(lm) {
+        // 更严格的手指伸直判断 (结合指尖到指根的距离比)
+        const isFingerUp = (tipIdx, baseIdx) => {
+            const fingerLen = Math.hypot(lm[tipIdx].x - lm[baseIdx].x, lm[tipIdx].y - lm[baseIdx].y);
+            const palmLen = Math.hypot(lm[baseIdx].x - lm[0].x, lm[baseIdx].y - lm[0].y);
+            return fingerLen > palmLen * 0.8 && lm[tipIdx].y < lm[baseIdx].y; // 且指尖在指根上方
+        };
+
+        // 拇指判断：X轴方向远离手掌
+        const thumbOpen = Math.abs(lm[4].x - lm[2].x) > 0.06; 
+        const indexUp = isFingerUp(8, 5);
+        const middleUp = isFingerUp(12, 9);
+        const ringUp = isFingerUp(16, 13);
+        const pinkyUp = isFingerUp(20, 17);
+
+        let shape = currentShape;
+        const upCount = [thumbOpen, indexUp, middleUp, ringUp, pinkyUp].filter(Boolean).length;
+
+        if (upCount >= 4) {
+            shape = 'sphere'; // 张手
+        } else if (upCount === 0) {
+            shape = 'torus'; // 握拳
+        } else if (indexUp && middleUp && !ringUp && !pinkyUp && !thumbOpen) {
+            shape = 'text'; // 剪刀手
+        } else if (indexUp && !middleUp && !ringUp && !pinkyUp && !thumbOpen) {
+            shape = 'star'; // 食指
+        } else if (thumbOpen && !indexUp && !middleUp && !ringUp && !pinkyUp) {
+            shape = 'heart'; // 拇指
+        }
+        setShape(shape);
+    }
+
+    // --- 4. 物理与渲染循环 ---
+    let lastTime = 0;
+    function animate(time) {
+        requestAnimationFrame(animate);
+        
+        const dt = time - lastTime;
+        if(dt > 500) {
+            fpsText.innerText = Math.round(1000 / dt * 30);
+            lastTime = time;
+        }
+
+        if(!points) return;
+
+        // 更新着色器时间uniform，实现颜色流动
+        points.material.uniforms.uTime.value = time * 0.0005; // 速度系数
+
+        const positions = points.geometry.attributes.position.array;
+        // 使用平滑后的速度判断风暴
+        const speed = smoothedHandVelocity.length();
+        const isStorm = speed > CONFIG.windThreshold;
+
+        // 深度推拉
+        const targetScale = 1.0 + handSizeFactor * 1.2;
+        points.scale.setScalar(THREE.MathUtils.lerp(points.scale.x, targetScale, 0.04));
+
+        // 核心物理迭代
+        for(let i=0; i<CONFIG.particleCount; i++) {
+            const idx = i * 3;
+            const px = positions[idx];
+            const py = positions[idx+1];
+            const pz = positions[idx+2];
+            
+            const p = particlesData[i];
+
+            // 1. 弹簧力：更软的胡克定律
+            const ax = (p.tx - px) * CONFIG.stiffness;
+            const ay = (p.ty - py) * CONFIG.stiffness;
+            const az = (p.tz - pz) * CONFIG.stiffness;
+
+            p.vx += ax; p.vy += ay; p.vz += az;
+
+            // 2. 风暴交互
+            if(isStorm) {
+                // 为了性能，只计算 XY 平面距离进行快速剔除
+                const dx = px - handCentroid.x;
+                const dy = py - handCentroid.y;
+                if (Math.abs(dx) < 20 && Math.abs(dy) < 20) { // 快速包围盒检查
+                    const dz = pz - handCentroid.z;
+                    const distSq = dx*dx + dy*dy + dz*dz;
+                    
+                    if(distSq < 200 && distSq > 1) { // 防止除零
+                        const dist = Math.sqrt(distSq);
+                        const force = (1 - dist/15) * CONFIG.windForce * speed;
+                        // 施加力：沿手速度方向 + 径向斥力
+                        p.vx += smoothedHandVelocity.x * force * 2.0 + (dx/dist) * force;
+                        p.vy += smoothedHandVelocity.y * force * 2.0 + (dy/dist) * force;
+                        p.vz += smoothedHandVelocity.z * force * 1.5 + (dz/dist) * force;
+                    }
+                }
+            }
+
+            // 3. 阻尼：更高的阻尼模拟液体感
+            p.vx *= CONFIG.damping;
+            p.vy *= CONFIG.damping;
+            p.vz *= CONFIG.damping;
+
+            positions[idx] += p.vx;
+            positions[idx+1] += p.vy;
+            positions[idx+2] += p.vz;
+        }
+
+        points.geometry.attributes.position.needsUpdate = true;
+        
+        // 缓慢自转增加动感
+        points.rotation.y += 0.0005;
+        points.rotation.z += 0.0002;
+
+        renderer.render(scene, camera);
+    }
+
+    initThree();
+    document.getElementById('start-btn').addEventListener('click', initMediaPipe);
+
+</script>
+</body>
+</html>
